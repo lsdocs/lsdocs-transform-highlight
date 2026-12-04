@@ -28,9 +28,10 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use lsdocs_plugin_sdk::doctree::{CodeBlock, Custom, Node};
-use lsdocs_plugin_sdk::protocol::{RenderTransformEachParams, RenderTransformEachResult};
-use lsdocs_plugin_sdk::{Context, Plugin, PluginResult, Transformer};
+use lsdocs_plugin_sdk::doctree::{CodeBlock, Custom, Document, Node};
+use lsdocs_plugin_sdk::hooks::{DocumentOutput, Hook, Rewrite, RewriteDocument};
+use lsdocs_plugin_sdk::protocol::{Defines, NodeDefinition, Stage};
+use lsdocs_plugin_sdk::{Context, Kind, Plugin, PluginResult};
 use serde_json::{Value, json};
 use syntect::html::{ClassStyle, ClassedHTMLGenerator};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
@@ -55,32 +56,45 @@ pub fn plugin() -> Plugin {
                 ],
             )
         })
-        .transformer(Highlight)
+        // The hook inserts `custom:highlight` nodes.
+        .defines(|_| Defines {
+            nodes: vec![NodeDefinition {
+                name: "custom:highlight".into(),
+                ..NodeDefinition::default()
+            }],
+            ..Defines::default()
+        })
+        .hook(
+            // Reads code blocks (the only node kind it looks at; it
+            // descends through every container to find them). Replaces
+            // each highlightable one with a `custom:highlight` node that
+            // keeps the original code block as its child, so both kinds
+            // are written. Reads and writes no metadata. Declared the same
+            // whatever the `languages` and `aliases` settings say: they
+            // only narrow which blocks change.
+            Hook::document("highlight", Stage::Decorate)
+                .reads_nodes([Kind::CodeBlock])
+                .writes_nodes([Kind::CodeBlock])
+                .writes_custom(&["highlight"]),
+            Highlight,
+        )
         .cacheable()
 }
 
-/// The highlighting transformer.
+/// The highlighting hook.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Highlight;
 
-impl Transformer for Highlight {
-    fn nodes(&self) -> Vec<String> {
-        vec!["code_block".into()]
-    }
-
-    async fn apply(
+impl RewriteDocument for Highlight {
+    async fn run(
         &self,
-        params: RenderTransformEachParams,
+        document: &mut Document,
+        _out: &mut DocumentOutput<Rewrite>,
         ctx: &Context,
-    ) -> PluginResult<RenderTransformEachResult> {
+    ) -> PluginResult<()> {
         let options = Options::from_value(ctx.settings());
-        let mut document = params.document;
         highlight_all(&mut document.children, &options);
-        Ok(RenderTransformEachResult {
-            document,
-            diagnostics: vec![],
-            dependencies: vec![],
-        })
+        Ok(())
     }
 }
 
@@ -195,7 +209,7 @@ fn escape_attr(s: &str) -> String {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
-    use lsdocs_plugin_sdk::doctree::{BlockQuote, Document};
+    use lsdocs_plugin_sdk::doctree::BlockQuote;
     use lsdocs_plugin_sdk::protocol::InitializeParams;
     use lsdocs_plugin_sdk::testing;
 
@@ -207,16 +221,44 @@ mod tests {
         })
     }
 
+    /// The declaration as written down in the PR description: a later change
+    /// shows as a diff here.
+    #[test]
+    fn declares_hooks() {
+        let plugin = plugin();
+        let setup = plugin.setup(&InitializeParams::default()).unwrap();
+        let caps = plugin.capabilities_for(&setup);
+        assert_eq!(
+            serde_json::to_value(&caps.hooks).unwrap(),
+            json!([{
+                "id": "highlight",
+                "scope": "document",
+                "stage": "decorate",
+                "reads": [
+                    { "node": "code_block" },
+                ],
+                "writes": [
+                    { "node": "code_block" },
+                    { "node": "custom:highlight" },
+                ],
+            }])
+        );
+        assert_eq!(
+            serde_json::to_value(&caps.defines).unwrap(),
+            json!({ "nodes": [{ "name": "custom:highlight" }] })
+        );
+    }
+
     async fn run(options: Value, children: Vec<Node>) -> Vec<Node> {
         let mut doc = Document::new("a.md");
         doc.children = children;
-        let init = lsdocs_plugin_sdk::Setup::with_settings(
+        let setup = lsdocs_plugin_sdk::Setup::with_settings(
             InitializeParams {
                 ..InitializeParams::default()
             },
             options,
         );
-        let mut out = testing::run_transform(&plugin(), &init, vec![doc])
+        let mut out = testing::run_hooks_in(&plugin(), &testing::context(&setup), vec![doc])
             .await
             .unwrap();
         out.remove(0).0.children
