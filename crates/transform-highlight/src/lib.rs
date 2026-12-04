@@ -30,7 +30,7 @@ use std::sync::LazyLock;
 
 use lsdocs_plugin_sdk::doctree::{CodeBlock, Custom, Document, Node};
 use lsdocs_plugin_sdk::hooks::{DocumentOutput, Hook, Rewrite, RewriteDocument};
-use lsdocs_plugin_sdk::protocol::Stage;
+use lsdocs_plugin_sdk::protocol::{Defines, NodeDefinition, Stage};
 use lsdocs_plugin_sdk::{Context, Kind, Plugin, PluginResult};
 use serde_json::{Value, json};
 use syntect::html::{ClassStyle, ClassedHTMLGenerator};
@@ -55,6 +55,14 @@ pub fn plugin() -> Plugin {
                     ("aliases", lsdocs_plugin_sdk::config::Kind::Table),
                 ],
             )
+        })
+        // The hook inserts `custom:highlight` nodes.
+        .defines(|_| Defines {
+            nodes: vec![NodeDefinition {
+                name: "custom:highlight".into(),
+                ..NodeDefinition::default()
+            }],
+            ..Defines::default()
         })
         .hook(
             // Reads code blocks (the only node kind it looks at; it
@@ -217,7 +225,9 @@ mod tests {
     /// shows as a diff here.
     #[test]
     fn declares_hooks() {
-        let caps = plugin().capabilities();
+        let plugin = plugin();
+        let setup = plugin.setup(&InitializeParams::default()).unwrap();
+        let caps = plugin.capabilities_for(&setup);
         assert_eq!(
             serde_json::to_value(&caps.hooks).unwrap(),
             json!([{
@@ -233,19 +243,22 @@ mod tests {
                 ],
             }])
         );
-        assert_eq!(caps.defines, Default::default());
+        assert_eq!(
+            serde_json::to_value(&caps.defines).unwrap(),
+            json!({ "nodes": [{ "name": "custom:highlight" }] })
+        );
     }
 
     async fn run(options: Value, children: Vec<Node>) -> Vec<Node> {
         let mut doc = Document::new("a.md");
         doc.children = children;
-        let init = lsdocs_plugin_sdk::Setup::with_settings(
+        let setup = lsdocs_plugin_sdk::Setup::with_settings(
             InitializeParams {
                 ..InitializeParams::default()
             },
             options,
         );
-        let mut out = testing::run_transform(&plugin(), &init, vec![doc])
+        let mut out = testing::run_hooks_in(&plugin(), &testing::context(&setup), vec![doc])
             .await
             .unwrap();
         out.remove(0).0.children
