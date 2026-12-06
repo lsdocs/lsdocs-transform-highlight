@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/lsdocs/lsdocs-transform-highlight/compare/lsdocs-transform-highlight/v0.1.0...lsdocs-transform-highlight/v0.1.1) - 2026-12-06
+
+### Other
+
+- declare hooks ([#14](https://github.com/lsdocs/lsdocs-transform-highlight/pull/14))
+
 ## [0.1.0](https://github.com/lsdocs/lsdocs-transform-highlight/releases/tag/lsdocs-transform-highlight/v0.1.0) - 2026-11-22
 
 ### Added
