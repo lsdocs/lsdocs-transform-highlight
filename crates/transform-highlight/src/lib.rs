@@ -72,7 +72,7 @@ pub fn plugin() -> Plugin {
             // are written. Reads and writes no metadata. Declared the same
             // whatever the `languages` and `aliases` settings say: they
             // only narrow which blocks change.
-            Hook::document("highlight", Stage::Decorate)
+            Hook::document("highlight", Stage::Layout)
                 .reads_nodes([Kind::CodeBlock])
                 .writes_nodes([Kind::CodeBlock])
                 .writes_custom(&["highlight"]),
@@ -233,7 +233,7 @@ mod tests {
             json!([{
                 "id": "highlight",
                 "scope": "document",
-                "stage": "decorate",
+                "stage": "layout",
                 "reads": [
                     { "node": "code_block" },
                 ],
