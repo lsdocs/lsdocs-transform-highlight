@@ -7,16 +7,19 @@
 //!
 //! ```json
 //! {"type": "custom", "kind": "highlight",
-//!  "attrs": {"language": "rust", "html": "<pre class=\"highlight\">...</pre>\n"},
+//!  "attrs": {"language": "rust", "tokens": [
+//!    ["source.rust", [["storage.type.function.rust", ["fn"]], " ", "..."]]]},
 //!  "children": [{"type": "code_block", "language": "rust", "value": "..."}]}
 //! ```
 //!
-//! `attrs.html` is the highlighted block for HTML renderers. Tokens are
-//! `<span>`s with CSS classes from their syntax scopes, prefixed `hl-`
-//! (`keyword.control` becomes `hl-keyword hl-control`), so a stylesheet
-//! picks the colors and light and dark themes both work; `render-html`'s
-//! default theme has one. The original code block stays as the only child,
-//! so renderers that don't know `custom:highlight` can render it unchanged.
+//! `attrs.tokens` is the code as a tree of tokens, for every format. A
+//! token is a string, or `[scope, [tokens]]`: the tokens that the scope
+//! holds, which is named as Sublime Text and TextMate name them. The
+//! strings, joined, are the block's code. A renderer picks the look of
+//! each scope: `render-html` makes it a `<span>` whose CSS classes are the
+//! parts of its name (`keyword.control` becomes `hl-keyword hl-control`).
+//! The original code block stays as the only child, so renderers that don't
+//! know `custom:highlight` can render it unchanged.
 //!
 //! Code blocks without a language, or in a language it does not know, are
 //! left alone.
@@ -28,17 +31,13 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use lsdocs_plugin_sdk::doctree::{CodeBlock, Custom, Document, Node};
+use lsdocs_plugin_sdk::doctree::{Custom, Document, Node};
 use lsdocs_plugin_sdk::hooks::{DocumentOutput, Hook, Rewrite, RewriteDocument};
 use lsdocs_plugin_sdk::protocol::{Defines, NodeDefinition, Stage};
 use lsdocs_plugin_sdk::{Context, Kind, Plugin, PluginResult};
 use serde_json::{Value, json};
-use syntect::html::{ClassStyle, ClassedHTMLGenerator};
-use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::parsing::{BasicScopeStackOp, ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
-
-/// Prefix of the CSS classes on highlighted tokens.
-pub const CLASS_PREFIX: &str = "hl-";
 
 /// The syntaxes bundled with `two-face` (those of `syntect` plus `bat`'s
 /// extras, such as TOML and TypeScript), loaded on first use.
@@ -157,7 +156,7 @@ fn highlight_all(nodes: &mut [Node], options: &Options) {
         if let Node::CodeBlock(block) = node {
             let syntax = block.language.as_deref().and_then(|l| options.syntax(l));
             if let Some(syntax) = syntax
-                && let Some(html) = highlight(block, syntax)
+                && let Some(tokens) = highlight(&block.value, syntax)
             {
                 let block = std::mem::take(block);
                 *node = Node::Custom(Custom {
@@ -165,7 +164,7 @@ fn highlight_all(nodes: &mut [Node], options: &Options) {
                     kind: "highlight".into(),
                     attrs: BTreeMap::from([
                         ("language".into(), json!(block.language)),
-                        ("html".into(), json!(html)),
+                        ("tokens".into(), Value::Array(tokens)),
                     ]),
                     children: vec![Node::CodeBlock(block)],
                 });
@@ -176,40 +175,84 @@ fn highlight_all(nodes: &mut [Node], options: &Options) {
     }
 }
 
-/// The block as highlighted HTML, or `None` if `syntect` fails on it.
-fn highlight(block: &CodeBlock, syntax: &SyntaxReference) -> Option<String> {
-    let mut generator = ClassedHTMLGenerator::new_with_class_style(
-        syntax,
-        &SYNTAXES,
-        ClassStyle::SpacedPrefixed {
-            prefix: CLASS_PREFIX,
-        },
-    );
-    for line in LinesWithEndings::from(&block.value) {
-        generator
-            .parse_html_for_line_which_includes_newline(line)
-            .ok()?;
+/// The tokens of `code`, or `None` if `syntect` fails on it.
+fn highlight(code: &str, syntax: &SyntaxReference) -> Option<Vec<Value>> {
+    let mut state = ParseState::new(syntax);
+    let mut stack = ScopeStack::new();
+    let mut tree = Tree::default();
+    for line in LinesWithEndings::from(code) {
+        let mut done = 0;
+        for (at, op) in state.parse_line(line, &SYNTAXES).ok()? {
+            tree.text(line.get(done..at)?);
+            done = at;
+            stack
+                .apply_with_hook(&op, |op, _| match op {
+                    BasicScopeStackOp::Push(scope) => tree.open(scope.build_string()),
+                    BasicScopeStackOp::Pop => tree.close(),
+                })
+                .ok()?;
+        }
+        tree.text(line.get(done..)?);
     }
-    let language = block.language.as_deref().unwrap_or_default();
-    Some(format!(
-        "<pre class=\"highlight\"><code class=\"language-{}\">{}</code></pre>\n",
-        escape_attr(language),
-        generator.finalize()
-    ))
+    Some(tree.finish())
 }
 
-fn escape_attr(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+/// The tokens read so far.
+#[derive(Default)]
+struct Tree {
+    /// The tokens outside every open scope.
+    root: Vec<Value>,
+    /// The open scopes, the outermost first, each with its tokens.
+    open: Vec<(String, Vec<Value>)>,
+}
+
+impl Tree {
+    /// The tokens of the innermost open scope.
+    fn top(&mut self) -> &mut Vec<Value> {
+        match self.open.last_mut() {
+            Some((_, tokens)) => tokens,
+            None => &mut self.root,
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let tokens = self.top();
+        if let Some(Value::String(last)) = tokens.last_mut() {
+            last.push_str(text);
+        } else {
+            tokens.push(Value::String(text.to_owned()));
+        }
+    }
+
+    fn open(&mut self, scope: String) {
+        self.open.push((scope, Vec::new()));
+    }
+
+    /// Closes the innermost scope, which is left out if nothing is in it.
+    fn close(&mut self) {
+        if let Some((scope, tokens)) = self.open.pop()
+            && !tokens.is_empty()
+        {
+            self.top().push(json!([scope, tokens]));
+        }
+    }
+
+    fn finish(mut self) -> Vec<Value> {
+        while !self.open.is_empty() {
+            self.close();
+        }
+        self.root
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
-    use lsdocs_plugin_sdk::doctree::BlockQuote;
+    use lsdocs_plugin_sdk::doctree::{BlockQuote, CodeBlock};
     use lsdocs_plugin_sdk::protocol::InitializeParams;
     use lsdocs_plugin_sdk::testing;
 
@@ -264,13 +307,114 @@ mod tests {
         out.remove(0).0.children
     }
 
-    fn html(node: &Node) -> &str {
+    fn tokens(node: &Node) -> &[Value] {
         let Node::Custom(custom) = node else {
             panic!("not highlighted: {node:?}")
         };
         assert_eq!(custom.kind, "highlight");
         assert!(matches!(custom.children[..], [Node::CodeBlock(_)]));
-        custom.attrs["html"].as_str().unwrap()
+        custom.attrs["tokens"].as_array().unwrap()
+    }
+
+    /// The texts of `tokens`, joined.
+    fn joined(tokens: &[Value]) -> String {
+        tokens
+            .iter()
+            .map(|t| match t {
+                Value::String(text) => text.clone(),
+                t => joined(t[1].as_array().unwrap()),
+            })
+            .collect()
+    }
+
+    /// `tokens` as HTML: a `<span>` for each scope, with its parts as
+    /// classes.
+    fn html(tokens: &[Value]) -> String {
+        tokens
+            .iter()
+            .map(|t| match t {
+                Value::String(text) => lsdocs_plugin_sdk::html::escape(text),
+                t => {
+                    let classes: Vec<String> = t[0]
+                        .as_str()
+                        .unwrap()
+                        .split('.')
+                        .map(|part| format!("hl-{part}"))
+                        .collect();
+                    let inner = html(t[1].as_array().unwrap());
+                    format!("<span class=\"{}\">{inner}</span>", classes.join(" "))
+                }
+            })
+            .collect()
+    }
+
+    /// Code in some languages.
+    const SAMPLES: &[(&str, &str)] = &[
+        (
+            "rust",
+            "/// Doc.\nfn main<'a>() -> Option<u8> {\n    let x = \"<hi>\\n\"; // it's\n    a()()\n}\n",
+        ),
+        (
+            "python",
+            "@dec\ndef f(a: int = 1) -> str:\n    \"\"\"Doc.\n\n    More.\"\"\"\n    return f\"{a!r} é\"\n",
+        ),
+        (
+            "cpp",
+            "#include <map>\ntemplate <class T> struct S : B { T x[3]; /* a\n b */ };\n",
+        ),
+        ("json", "{\"a\": [1, true, null], \"b\": \"\\u00e9\"}\n"),
+        ("toml", "# c\n[a.b]\nx = \"y\"\nd = 2020-01-01\n"),
+        (
+            "bash",
+            "for f in *.md; do echo \"${f%.md}\" | sed 's/a/b/'; done",
+        ),
+        (
+            "html",
+            "<p class=\"a\">&amp;</p>\n<script>\nlet x = `a${1}`;\n</script>\n<style>a { b: c }</style>\n",
+        ),
+        (
+            "markdown",
+            "# Title\n\n*a* [b](c)\n\n```rust\nfn x() {}\n```\n\n- item `code`\n",
+        ),
+    ];
+
+    #[tokio::test]
+    async fn tokens_keep_the_code() {
+        for (language, value) in SAMPLES {
+            let out = run(Value::Null, vec![code(Some(language), value)]).await;
+            assert_eq!(joined(tokens(&out[0])), *value, "{language}");
+        }
+    }
+
+    /// The tree has what `syntect`'s own HTML has.
+    #[test]
+    fn tokens_make_syntects_html() {
+        use syntect::html::{ClassStyle, ClassedHTMLGenerator};
+        for (language, value) in SAMPLES {
+            let syntax = find_syntax(language).unwrap();
+            let mut generator = ClassedHTMLGenerator::new_with_class_style(
+                syntax,
+                &SYNTAXES,
+                ClassStyle::SpacedPrefixed { prefix: "hl-" },
+            );
+            for line in LinesWithEndings::from(value) {
+                generator
+                    .parse_html_for_line_which_includes_newline(line)
+                    .unwrap();
+            }
+            let ours = html(&highlight(value, syntax).unwrap());
+            assert_eq!(ours, generator.finalize(), "{language}");
+        }
+    }
+
+    #[test]
+    fn brackets_side_by_side_stay_apart() {
+        let syntax = find_syntax("rust").unwrap();
+        let all = json!(highlight("fn a() { b()() }\n", syntax).unwrap()).to_string();
+        // The end of the first pair and the start of the second.
+        let apart = "[\"meta.group.rust\",[[\"punctuation.section.group.end.rust\",[\")\"]]]],\
+                     [\"meta.group.rust\",[[\"punctuation.section.group.begin.rust\",[\"(\"]]]]";
+        assert!(all.contains(apart), "{all}");
     }
 
     #[tokio::test]
@@ -289,21 +433,21 @@ mod tests {
             ],
         )
         .await;
-        let rust = html(&out[0]);
+        let Node::Custom(rust) = &out[0] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(rust.attrs["language"], "rust");
+        let rust = json!(tokens(&out[0])).to_string();
         assert!(
-            rust.starts_with("<pre class=\"highlight\"><code class=\"language-rust\">"),
+            rust.contains("[\"storage.type.function.rust\",[\"fn\"]]"),
             "{rust}"
         );
-        assert!(
-            rust.contains("<span class=\"hl-storage hl-type hl-function hl-rust\">fn</span>"),
-            "{rust}"
-        );
-        // Code text is escaped.
-        assert!(rust.contains("&lt;hi&gt;"), "{rust}");
-        assert!(html(&out[1]).contains("hl-comment"));
+        // The text is the code's own, not escaped.
+        assert!(rust.contains("<hi>"), "{rust}");
+        assert!(html(tokens(&out[1])).contains("hl-comment"));
         assert!(matches!(out[2], Node::CodeBlock(_)));
         assert!(matches!(out[3], Node::CodeBlock(_)));
-        assert!(html(&out[4].children()[0]).contains("language-toml"));
+        assert!(html(tokens(&out[4].children()[0])).contains("hl-toml"));
     }
 
     #[tokio::test]
@@ -317,6 +461,6 @@ mod tests {
         )
         .await;
         assert!(matches!(out[0], Node::CodeBlock(_)));
-        assert!(html(&out[1]).contains("hl-json"));
+        assert!(html(tokens(&out[1])).contains("hl-json"));
     }
 }
